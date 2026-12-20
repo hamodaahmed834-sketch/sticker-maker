@@ -57,14 +57,25 @@ def download(url, path):
 
 
 def clip_times(total):
+    """Three clip starts per video, chosen from the video length (Ahmed's rule)."""
     if total <= 0:
         return []
-    ts = [0.0]
-    if total >= 2 * CLIP:
-        ts.append(max(0.0, total / 2 - CLIP / 2))
-    if total >= 1.5 * CLIP:
-        ts.append(max(0.0, total - CLIP))
-    return sorted(set(round(t, 2) for t in ts))
+    d = float(total)
+    if d < 60:
+        starts = [0.0, d / 2 - CLIP / 2, d - CLIP]
+    elif d <= 180:
+        starts = [60.0, d / 2 - CLIP / 2, d - 70.0]
+    else:
+        starts = [120.0, d / 2 - CLIP / 2, d - 130.0]
+    out = []
+    for s in starts:
+        s = max(0.0, s)
+        if s + CLIP > d + 0.01:
+            continue
+        if any(abs(s - o) < 1.0 for o in out):
+            continue
+        out.append(round(s, 2))
+    return sorted(out)
 
 
 def _encode_webp(src, start, dur, fps, q, out):
