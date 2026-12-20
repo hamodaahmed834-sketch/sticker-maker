@@ -197,6 +197,11 @@ def encode_clip(src, start, length, work, idx):
     if not best:
         return None
     size, L, q = best
+    if not os.path.exists(webp):
+        # a failed final attempt can leave no file behind - redo the best settings
+        _ENC(src, start, L, 12, q, webp)
+    if not os.path.exists(webp):
+        return None
     print("[clip] %04d start=%.1f len=%.1f q=%d size=%.1fKB" % (idx, start, L, q, size / 1024.0), flush=True)
     subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(L), "-i", src, "-vn",
                     "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "24k", opus], capture_output=True)
@@ -324,9 +329,13 @@ def main():
         os.makedirs(os.path.join(work, "stickers"))
         os.makedirs(os.path.join(work, "sounds"))
         indices = []
-        for n, (vd, ci) in enumerate(batch, 1):
-            shutil.copyfile(os.path.join(vd, "stickers", "%04d.webp" % ci),
-                            os.path.join(work, "stickers", "%04d.webp" % n))
+        n = 0
+        for vd, ci in batch:
+            src_webp = os.path.join(vd, "stickers", "%04d.webp" % ci)
+            if not os.path.exists(src_webp):
+                continue
+            n += 1
+            shutil.copyfile(src_webp, os.path.join(work, "stickers", "%04d.webp" % n))
             op = os.path.join(vd, "sounds", "%04d.opus" % ci)
             if os.path.exists(op):
                 shutil.copyfile(op, os.path.join(work, "sounds", "%04d.opus" % n))
