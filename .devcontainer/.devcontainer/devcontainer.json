@@ -1,0 +1,17 @@
+{
+  "name": "sticker-maker",
+  "image": "mcr.microsoft.com/devcontainers/python:1-3.11-bookworm",
+  "onCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg && pip install --no-cache-dir -r requirements.txt",
+  "postStartCommand": "bash -lc 'pkill -f \"python -u app.py\" || true; nohup python -u app.py > /tmp/sticker.log 2>&1 &'",
+  "forwardPorts": [10000],
+  "portsAttributes": {
+    "10000": {
+      "label": "sticker-api",
+      "visibility": "public",
+      "onAutoForward": "notify"
+    }
+  },
+  "hostRequirements": {
+    "cpus": 2
+  }
+}
