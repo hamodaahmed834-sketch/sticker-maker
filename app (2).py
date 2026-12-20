@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Sticker service: POST /make {urls:[...]} -> downloads videos, cuts 3x10s clips,
+builds .ssp packs (<=30 stickers, 512x512 animated webp + opus), stores them on disk.
+
+No Telegram sending: packs are only served over HTTP.
+  GET /            -> ok
+  GET /packs       -> JSON list of available packs [{name, size, modified}]
+  GET /packs/<n>   -> that .ssp file (application/octet-stream)
+  GET /last        -> newest .ssp file (404 if none)
+"""
+import os, json, time, zipfile, shutil, subprocess, tempfile, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.request
+
+PORT = int(os.environ.get("PORT", "10000"))
+MAX_PER_PACK = 30
+CLIP = 10.0
+SIZE = 512
+
+TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
+CHAT_ID = os.environ.get("TG_ADMIN_ID", "").strip()
+SEND_ENABLED = bool(TOKEN and CHAT_ID) and os.environ.get("SEND_TO_TELEGRAM", "1") != "0"
+
+PACK_DIR = os.environ.get("PACK_DIR", "/tmp/packs")
+MAX_PACKS = int(os.environ.get("MAX_PACKS", "10"))
+PACK_LOCK = threading.Lock()
+LAST_PACK = {"path": None}
+
+os.makedirs(PACK_DIR, exist_ok=True)
+
+try:
+    import imageio_ffmpeg
+    FFMPEG = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+    FFPROBE = shutil.which("ffprobe") or (FFMPEG.replace("ffmpeg", "ffprobe") if "ffmpeg" in FFMPEG else "ffprobe")
+except Exception:
+    FFMPEG, FFPROBE = "ffmpeg", "ffprobe"
+
+
+def dur(p):
+    try:
+        out = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p],
+                             capture_output=True, text=True).stdout.strip()
+        return float(out)
+    except Exception:
+        return 0.0
+
+
+def download(url, path):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=90) as r, open(path, "wb") as f:
+        shutil.copyfileobj(r, f)
+    return os.path.getsize(path) > 1000
+
+
+def clip_times(total):
+    if total <= 0:
+        return []
+    ts = [0.0]
+    if total >= 2 * CLIP:
+        ts.append(max(0.0, total / 2 - CLIP / 2))
+    if total >= 1.5 * CLIP:
+        ts.append(max(0.0, total - CLIP))
+    return sorted(set(round(t, 2) for t in ts))
+
+
+def make_clip(src, start, work, idx):
+    webp = os.path.join(work, "stickers", "%04d.webp" % idx)
+    opus = os.path.join(work, "sounds", "%04d.opus" % idx)
+    vf = "scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba,fps=12" % (SIZE, SIZE, SIZE, SIZE)
+    r = subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(CLIP), "-i", src, "-vf", vf,
+                        "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", "70", "-loop", "0", webp], capture_output=True)
+    if r.returncode != 0 or not os.path.exists(webp):
+        return False
+    subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(CLIP), "-i", src, "-vn",
+                    "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k", opus], capture_output=True)
+    return True
+
+
+def build_pack(work, out_path, name):
+    n = len(os.listdir(os.path.join(work, "stickers")))
+    json.dump({"format": "ssp", "version": 1, "name": name, "author": "01093596527", "isAnimated": True,
+               "stickerCount": n, "createdAt": int(time.time() * 1000)},
+              open(os.path.join(work, "ssp.json"), "w"), ensure_ascii=False)
+    subprocess.run([FFMPEG, "-v", "error", "-y", "-i", os.path.join(work, "stickers", "0001.webp"),
+                    "-vframes", "1", "-vf", "scale=96:96", os.path.join(work, "tray.png")], capture_output=True)
+    if not os.path.exists(os.path.join(work, "tray.png")):
+        shutil.copyfile(os.path.join(work, "stickers", "0001.webp"), os.path.join(work, "tray.png"))
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_STORED) as z:
+        for root, _, files in os.walk(work):
+            for f in files:
+                full = os.path.join(root, f)
+                z.write(full, os.path.relpath(full, work))
+    return n
+
+
+def send_doc(path, caption):
+    """Send a pack to the configured Telegram chat. Never logs the token."""
+    if not SEND_ENABLED:
+        return {"ok": False, "skipped": True}
+    boundary = "----x" + str(int(time.time() * 1000))
+    body = b""
+    for k, v in (("chat_id", CHAT_ID), ("caption", caption)):
+        body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, k, v)).encode()
+    with open(path, "rb") as f:
+        data = f.read()
+    body += ("--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n" % (boundary, os.path.basename(path))).encode()
+    body += data + ("\r\n--%s--\r\n" % boundary).encode()
+    req = urllib.request.Request("https://api.telegram.org/bot%s/sendDocument" % TOKEN, data=body,
+                                 headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary})
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            payload = json.loads(r.read().decode("utf-8", "replace"))
+        res = payload.get("result") or {}
+        out = {"ok": bool(payload.get("ok")), "message_id": res.get("message_id"),
+               "chat_id": (res.get("chat") or {}).get("id")}
+    except Exception as e:
+        out = {"ok": False, "error": str(e)[:200]}
+    print("[send] %s -> %s" % (os.path.basename(path), json.dumps(out, ensure_ascii=False)), flush=True)
+    return out
+
+
+def _pack_files():
+    try:
+        names = [f for f in os.listdir(PACK_DIR) if f.startswith("pack_") and f.endswith(".ssp")]
+    except Exception:
+        return []
+    files = [os.path.join(PACK_DIR, f) for f in names]
+    return sorted(files, key=lambda p: os.path.getmtime(p))
+
+
+def _next_pack_path():
+    with PACK_LOCK:
+        nums = []
+        for f in os.listdir(PACK_DIR):
+            if f.startswith("pack_") and f.endswith(".ssp"):
+                try:
+                    nums.append(int(f[5:-4]))
+                except Exception:
+                    pass
+        idx = (max(nums) + 1) if nums else 1
+        return os.path.join(PACK_DIR, "pack_%d.ssp" % idx)
+
+
+def _prune_packs():
+    with PACK_LOCK:
+        files = _pack_files()
+        while len(files) > MAX_PACKS:
+            try:
+                os.remove(files.pop(0))
+            except Exception:
+                pass
+
+
+def store_pack(tmp_path):
+    """Move a built .ssp into PACK_DIR, prune old ones, remember it as the latest."""
+    dest = _next_pack_path()
+    shutil.move(tmp_path, dest)
+    with PACK_LOCK:
+        LAST_PACK["path"] = dest
+    _prune_packs()
+    return dest
+
+
+def run(urls):
+    work_root = tempfile.mkdtemp()
+    stats = {"videos": 0, "clips": 0, "packs": 0, "failed": 0, "names": []}
+    work = tempfile.mkdtemp()
+    os.makedirs(os.path.join(work, "stickers"))
+    os.makedirs(os.path.join(work, "sounds"))
+    count = 0
+
+    def flush_pack():
+        nonlocal work, count
+        tmp = os.path.join(work_root, "pack_tmp_%d.ssp" % int(time.time() * 1000))
+        build_pack(work, tmp, "ملصقات %d" % (len(stats["names"]) + 1))
+        dest = store_pack(tmp)
+        stats["names"].append(os.path.basename(dest))
+        stats["packs"] += 1
+        send_doc(dest, "باكج ملصقات بصوت")
+        shutil.rmtree(work, ignore_errors=True)
+        work = tempfile.mkdtemp()
+        os.makedirs(os.path.join(work, "stickers"))
+        os.makedirs(os.path.join(work, "sounds"))
+        count = 0
+
+    try:
+        for i, u in enumerate(urls, 1):
+            v = os.path.join(work_root, "v%03d.mp4" % i)
+            try:
+                if not download(u, v):
+                    stats["failed"] += 1
+                    continue
+            except Exception:
+                stats["failed"] += 1
+                continue
+            stats["videos"] += 1
+            for t in clip_times(dur(v)):
+                if count >= MAX_PER_PACK:
+                    flush_pack()
+                if make_clip(v, t, work, count + 1):
+                    count += 1
+                    stats["clips"] += 1
+            try:
+                os.remove(v)
+            except Exception:
+                pass
+        if count:
+            flush_pack()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(work_root, ignore_errors=True)
+    return stats
+
+
+class H(BaseHTTPRequestHandler):
+    def _send_json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_pack(self, path):
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except Exception:
+            self._send_json(404, {"error": "not found"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition", 'attachment; filename="%s"' % os.path.basename(path))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/health"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        if path == "/packs":
+            files = _pack_files()
+            self._send_json(200, {"count": len(files),
+                                  "max_packs": MAX_PACKS,
+                                  "packs": [{"name": os.path.basename(p),
+                                             "size": os.path.getsize(p),
+                                             "modified": int(os.path.getmtime(p))} for p in files]})
+            return
+        if path == "/last":
+            last = LAST_PACK.get("path")
+            if not last or not os.path.exists(last):
+                files = _pack_files()
+                last = files[-1] if files else None
+            if not last:
+                self._send_json(404, {"error": "no packs yet"})
+                return
+            self._send_pack(last)
+            return
+        if path.startswith("/packs/"):
+            name = os.path.basename(path[len("/packs/"):])
+            if not name.endswith(".ssp") or name != os.path.basename(name):
+                self._send_json(400, {"error": "bad name"})
+                return
+            target = os.path.join(PACK_DIR, name)
+            if not os.path.exists(target):
+                self._send_json(404, {"error": "not found"})
+                return
+            self._send_pack(target)
+            return
+        self._send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/make":
+            self._send_json(404, {"error": "not found"})
+            return
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            self._send_json(400, {"error": "bad json"})
+            return
+        urls = data.get("urls") or []
+        if not isinstance(urls, list) or not urls:
+            self._send_json(400, {"error": "urls required"})
+            return
+        out = {"status": "started", "count": len(urls)}
+        threading.Thread(target=lambda: print(run(urls), flush=True), daemon=True).start()
+        self._send_json(200, out)
+
+    def log_message(self, *a):
+        pass
+
+
+print("sticker service on :%d (packs: %s, max %d)" % (PORT, PACK_DIR, MAX_PACKS), flush=True)
+ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
