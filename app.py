@@ -17,9 +17,9 @@ PORT = int(os.environ.get("PORT", "10000"))
 MAX_PER_PACK = 30
 CLIP = 10.0
 SIZE = 512
-QUALITY_STEPS = [(8, 8), (8, 5), (6, 5)]
-TARGET_BYTES = 450 * 1024
-MAX_STICKER_BYTES = 490 * 1024
+QUALITY_STEPS = [(8, 8), (8, 5), (6, 5), (5, 2), (4, 2)]
+DURATIONS = [CLIP, 8.0, 6.0]
+LIMIT_BYTES = 480 * 1024
 
 TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TG_ADMIN_ID", "").strip()
@@ -67,41 +67,47 @@ def clip_times(total):
     return sorted(set(round(t, 2) for t in ts))
 
 
-def _encode_webp(src, start, fps, q, out):
+def _encode_webp(src, start, dur, fps, q, out):
     vf = ("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:"
           "color=black@0,format=rgba,fps=%d" % (SIZE, SIZE, SIZE, SIZE, fps))
-    r = subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(CLIP), "-i", src, "-vf", vf,
+    r = subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", src, "-vf", vf,
                         "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", str(q), "-loop", "0", out],
                        capture_output=True)
     return r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0
 
 
 def make_clip(src, start, work, idx):
-    """Adaptive encode: (fps, q) ladder until the sticker fits the WhatsApp budget."""
+    """Adaptive encode: (fps,q) ladder, then shorter clips, until the sticker fits WhatsApp's budget.
+
+    A clip is never dropped: if no step gets under LIMIT_BYTES the smallest encode is kept.
+    """
     webp = os.path.join(work, "stickers", "%04d.webp" % idx)
     opus = os.path.join(work, "sounds", "%04d.opus" % idx)
-    size = None
-    for fps, q in QUALITY_STEPS:
-        if os.path.exists(webp):
-            try:
-                os.remove(webp)
-            except Exception:
-                pass
-        if not _encode_webp(src, start, fps, q, webp):
-            continue
-        size = os.path.getsize(webp)
-        print("[clip] %04d fps=%d q=%d size=%.1fKB" % (idx, fps, q, size / 1024.0), flush=True)
-        if size <= TARGET_BYTES:
+    chosen = None
+    best = None
+    for dur in DURATIONS:
+        steps = QUALITY_STEPS if dur >= CLIP - 0.01 else QUALITY_STEPS[-2:]
+        for fps, q in steps:
+            if not _encode_webp(src, start, dur, fps, q, webp):
+                continue
+            size = os.path.getsize(webp)
+            print("[clip] %04d dur=%.0fs fps=%d q=%d size=%.1fKB" % (idx, dur, fps, q, size / 1024.0), flush=True)
+            if best is None or size < best[0]:
+                best = (size, dur, fps, q)
+            if size <= LIMIT_BYTES:
+                chosen = (size, dur, fps, q)
+                break
+        if chosen:
             break
-    if size is None or size > MAX_STICKER_BYTES:
-        print("[clip] %04d rejected size=%s" % (idx, size), flush=True)
-        if os.path.exists(webp):
-            try:
-                os.remove(webp)
-            except Exception:
-                pass
+    if not chosen and best:
+        size, dur, fps, q = best
+        if _encode_webp(src, start, dur, fps, q, webp):
+            chosen = best
+            print("[clip] %04d kept smallest (%.1fKB)" % (idx, size / 1024.0), flush=True)
+    if not chosen:
         return False
-    subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(CLIP), "-i", src, "-vn",
+    dur = chosen[1]
+    subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", src, "-vn",
                     "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "24k", opus], capture_output=True)
     return True
 
