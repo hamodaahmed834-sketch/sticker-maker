@@ -10,6 +10,7 @@ No Telegram sending: packs are only served over HTTP.
 """
 import os, json, time, zipfile, shutil, subprocess, tempfile, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
 import urllib.request
 
 PORT = int(os.environ.get("PORT", "10000"))
@@ -66,9 +67,9 @@ def clip_times(total):
 def make_clip(src, start, work, idx):
     webp = os.path.join(work, "stickers", "%04d.webp" % idx)
     opus = os.path.join(work, "sounds", "%04d.opus" % idx)
-    vf = "scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba,fps=12" % (SIZE, SIZE, SIZE, SIZE)
+    vf = "scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba,fps=10" % (SIZE, SIZE, SIZE, SIZE)
     r = subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(CLIP), "-i", src, "-vf", vf,
-                        "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", "70", "-loop", "0", webp], capture_output=True)
+                        "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", "40", "-loop", "0", webp], capture_output=True)
     if r.returncode != 0 or not os.path.exists(webp):
         return False
     subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(CLIP), "-i", src, "-vn",
@@ -76,15 +77,45 @@ def make_clip(src, start, work, idx):
     return True
 
 
+def make_tray(webp_path, out_png):
+    """First frame of the animated webp -> 96x96 PNG (ffmpeg cannot decode animated webp)."""
+    try:
+        from PIL import Image
+    except Exception:
+        return False
+    try:
+        im = Image.open(webp_path)
+        try:
+            im.seek(0)
+        except Exception:
+            pass
+        im = im.convert("RGBA").resize((96, 96), Image.LANCZOS)
+        im.save(out_png, "PNG", optimize=True)
+        return os.path.exists(out_png)
+    except Exception as e:
+        print("[tray] pil failed: %s" % str(e)[:120], flush=True)
+        return False
+
+
+def _blank_tray(out_png):
+    try:
+        from PIL import Image
+        Image.new("RGBA", (96, 96), (0, 0, 0, 0)).save(out_png, "PNG")
+    except Exception:
+        pass
+
+
 def build_pack(work, out_path, name):
     n = len(os.listdir(os.path.join(work, "stickers")))
     json.dump({"format": "ssp", "version": 1, "name": name, "author": "01093596527", "isAnimated": True,
                "stickerCount": n, "createdAt": int(time.time() * 1000)},
               open(os.path.join(work, "ssp.json"), "w"), ensure_ascii=False)
-    subprocess.run([FFMPEG, "-v", "error", "-y", "-i", os.path.join(work, "stickers", "0001.webp"),
-                    "-vframes", "1", "-vf", "scale=96:96", os.path.join(work, "tray.png")], capture_output=True)
-    if not os.path.exists(os.path.join(work, "tray.png")):
-        shutil.copyfile(os.path.join(work, "stickers", "0001.webp"), os.path.join(work, "tray.png"))
+    tray = os.path.join(work, "tray.png")
+    if not make_tray(os.path.join(work, "stickers", "0001.webp"), tray):
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-i", os.path.join(work, "stickers", "0001.webp"),
+                        "-vframes", "1", "-vf", "scale=96:96", tray], capture_output=True)
+    if not os.path.exists(tray) or os.path.getsize(tray) > 200 * 1024:
+        _blank_tray(tray)
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_STORED) as z:
         for root, _, files in os.walk(work):
             for f in files:
@@ -113,6 +144,12 @@ def send_doc(path, caption):
         res = payload.get("result") or {}
         out = {"ok": bool(payload.get("ok")), "message_id": res.get("message_id"),
                "chat_id": (res.get("chat") or {}).get("id")}
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8", "replace")).get("description", "")
+        except Exception:
+            detail = ""
+        out = {"ok": False, "code": e.code, "description": str(detail)[:200]}
     except Exception as e:
         out = {"ok": False, "error": str(e)[:200]}
     print("[send] %s -> %s" % (os.path.basename(path), json.dumps(out, ensure_ascii=False)), flush=True)
