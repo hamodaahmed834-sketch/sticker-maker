@@ -17,6 +17,9 @@ PORT = int(os.environ.get("PORT", "10000"))
 MAX_PER_PACK = 30
 CLIP = 10.0
 SIZE = 512
+QUALITY_STEPS = [(8, 8), (8, 5), (6, 5)]
+TARGET_BYTES = 450 * 1024
+MAX_STICKER_BYTES = 490 * 1024
 
 TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TG_ADMIN_ID", "").strip()
@@ -64,16 +67,42 @@ def clip_times(total):
     return sorted(set(round(t, 2) for t in ts))
 
 
+def _encode_webp(src, start, fps, q, out):
+    vf = ("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:"
+          "color=black@0,format=rgba,fps=%d" % (SIZE, SIZE, SIZE, SIZE, fps))
+    r = subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(CLIP), "-i", src, "-vf", vf,
+                        "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", str(q), "-loop", "0", out],
+                       capture_output=True)
+    return r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0
+
+
 def make_clip(src, start, work, idx):
+    """Adaptive encode: (fps, q) ladder until the sticker fits the WhatsApp budget."""
     webp = os.path.join(work, "stickers", "%04d.webp" % idx)
     opus = os.path.join(work, "sounds", "%04d.opus" % idx)
-    vf = "scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba,fps=10" % (SIZE, SIZE, SIZE, SIZE)
-    r = subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(CLIP), "-i", src, "-vf", vf,
-                        "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", "40", "-loop", "0", webp], capture_output=True)
-    if r.returncode != 0 or not os.path.exists(webp):
+    size = None
+    for fps, q in QUALITY_STEPS:
+        if os.path.exists(webp):
+            try:
+                os.remove(webp)
+            except Exception:
+                pass
+        if not _encode_webp(src, start, fps, q, webp):
+            continue
+        size = os.path.getsize(webp)
+        print("[clip] %04d fps=%d q=%d size=%.1fKB" % (idx, fps, q, size / 1024.0), flush=True)
+        if size <= TARGET_BYTES:
+            break
+    if size is None or size > MAX_STICKER_BYTES:
+        print("[clip] %04d rejected size=%s" % (idx, size), flush=True)
+        if os.path.exists(webp):
+            try:
+                os.remove(webp)
+            except Exception:
+                pass
         return False
     subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(CLIP), "-i", src, "-vn",
-                    "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k", opus], capture_output=True)
+                    "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "24k", opus], capture_output=True)
     return True
 
 
