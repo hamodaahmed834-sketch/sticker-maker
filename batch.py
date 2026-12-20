@@ -249,7 +249,7 @@ def report_out(links, npacks, nstickers, chunk_id="?"):
 
 
 def bundle():
-    """final job: zip every downloaded pack into packs.zip and upload it once."""
+    """final job: zip the downloaded packs, 100 per zip, and upload each zip once."""
     root = os.path.join(HERE, "all-packs")
     files = []
     for dirpath, _, names in os.walk(root):
@@ -261,14 +261,21 @@ def bundle():
     if not files:
         print("ZIP_LINK none (no packs)", flush=True)
         return
-    zpath = os.path.join(HERE, "packs.zip")
-    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
-        for f in files:
-            z.write(f, os.path.basename(f))
-    log("packs.zip built: %.1fMB" % (os.path.getsize(zpath) / 1048576.0))
-    how, link = upload(zpath)
-    print("ZIP_LINK %s (%s) packs=%d" % (link, how, len(files)), flush=True)
-    report_out([link], len(files), 0, "bundle")
+    links = []
+    total = 0
+    for gi in range(0, len(files), 100):
+        group = files[gi:gi + 100]
+        zpath = os.path.join(HERE, "packs_%02d.zip" % (gi // 100 + 1))
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+            for f in group:
+                z.write(f, os.path.basename(f))
+        log("%s built: %d packs, %.1fMB" % (os.path.basename(zpath), len(group), os.path.getsize(zpath) / 1048576.0))
+        how, link = upload(zpath)
+        print("ZIP_LINK %s (%s) packs=%d" % (link, how, len(group)), flush=True)
+        if link:
+            links.append(link)
+        total += len(group)
+    report_out(links, total, 0, "bundle")
 
 
 def main():
