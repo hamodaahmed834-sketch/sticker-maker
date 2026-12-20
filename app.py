@@ -18,7 +18,7 @@ MAX_PER_PACK = 30
 CLIP = 10.0
 SIZE = 512
 ATTEMPTS = [(CLIP, 6, 4), (CLIP, 4, 2), (6.0, 4, 2)]
-LIMIT_BYTES = 480 * 1024
+LIMIT_BYTES = 490 * 1024
 
 TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TG_ADMIN_ID", "").strip()
