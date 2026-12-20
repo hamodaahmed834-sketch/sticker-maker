@@ -303,16 +303,19 @@ def write_manifest(pack_files, zip_links):
 def bundle():
     """final job: zip the downloaded packs 10 per file and upload every zip."""
     root = os.path.join(HERE, "all-packs")
-    files = []
+    links = []
     for dirpath, _, names in os.walk(root):
-        for nm in names:
-            if nm.endswith(".ssp"):
-                files.append(os.path.join(dirpath, nm))
-    files.sort()
-    log("bundling %d packs" % len(files))
-    if not files:
-        print("ZIP_LINK none (no packs)", flush=True)
-        return
+        for nm in sorted(names):
+            if nm.startswith("link_") and nm.endswith(".txt"):
+                link = open(os.path.join(dirpath, nm)).read().strip()
+                if link:
+                    links.append(link)
+    log("collected %d zip links from the jobs" % len(links))
+    for l in links:
+        print("ZIP_LINK " + l, flush=True)
+    write_manifest([], links)
+    report_out(links, 0, 0, "bundle")
+    return
     groups = [files[i:i + 10] for i in range(0, len(files), 10)]
     log("%d zip groups of <=10 packs" % len(groups))
     links = []
@@ -449,10 +452,27 @@ def main():
         print("PACK %d stickers=%d size=%.1fMB link=%s (%s)" % (num, n, os.path.getsize(out) / 1048576.0, link, how),
               flush=True)
     log("packs=%d stickers=%d elapsed=%.1fs" % (len(packs), total_stickers, time.time() - T0))
+    # upload this job's packs as one zip right here (artifacts are too big for the free quota)
+    zip_link = ""
+    if packs:
+        zpath = os.path.join(pack_dir, "chunk%02d_%dpacks.zip" % (idx, len(packs)))
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+            for num, n, out, fut in packs:
+                z.write(out, os.path.basename(out))
+        log("zip built: %s (%.1fMB)" % (os.path.basename(zpath), os.path.getsize(zpath) / 1048576.0))
+        how, zip_link = upload(zpath)
+        print("ZIP_LINK %s (%s)" % (zip_link, how), flush=True)
+        try:
+            os.remove(zpath)
+        except Exception:
+            pass
+
     stats.update({"chunk": idx, "offset": start, "links": len(urls), "packs": len(packs),
                   "stickers": total_stickers, "elapsed": round(time.time() - T0, 1)})
     with open(os.path.join(pack_dir, "stats_%02d.json" % idx), "w") as fh:
         json.dump(stats, fh)
+    with open(os.path.join(pack_dir, "link_%02d.txt" % idx), "w") as fh:
+        fh.write(zip_link or "")
     print("STATS_JSON " + json.dumps(stats), flush=True)
     print("LINKS_JSON " + json.dumps(links), flush=True)
     report_out(links, len(packs), total_stickers, idx)
