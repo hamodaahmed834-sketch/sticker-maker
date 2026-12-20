@@ -197,6 +197,27 @@ def make_video_clips(url, idx):
     return d, made, "dur=%.0fs clips=%d/%d" % (total, len(made), len(plan))
 
 
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip() or "sticker-packs-ahmed-8f3k2q9x7d"
+
+
+def report_out(links, npacks, nstickers, chunk_id="?"):
+    """push the result to an ntfy topic so the links can be read without the job log."""
+    if not NTFY_TOPIC:
+        return
+    payload = json.dumps({"chunk": chunk_id, "packs": npacks, "stickers": nstickers,
+                          "links": links, "elapsed": round(time.time() - T0, 1)}).encode()
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request("https://ntfy.sh/" + NTFY_TOPIC, data=payload,
+                                         headers={"User-Agent": "sticker-batch", "Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=30).read()
+            log("reported to ntfy")
+            return
+        except Exception as e:
+            log("ntfy report failed (%d): %s" % (attempt + 1, str(e)[:120]))
+            time.sleep(2)
+
+
 def main():
     idx = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     size = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
