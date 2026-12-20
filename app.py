@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
-"""Sticker service: POST /make {urls:[...]} -> downloads videos, cuts 3x10s clips,
-builds .ssp packs (<=30 stickers, 512x512 animated webp + opus), stores them on disk.
+"""Sticker service: POST /make {urls:[...]} -> downloads videos, cuts 3 clips each,
+builds .ssp packs (<=30 stickers, 512x512 animated webp + opus), stores them on disk,
+optionally sends them to a Telegram chat.
 
-No Telegram sending: packs are only served over HTTP.
-  GET /            -> ok
-  GET /packs       -> JSON list of available packs [{name, size, modified}]
-  GET /packs/<n>   -> that .ssp file (application/octet-stream)
-  GET /last        -> newest .ssp file (404 if none)
+  GET /            -> ok (no auth)
+  GET /packs       -> JSON list of available packs
+  GET /packs/<n>   -> that .ssp file
+  GET /last        -> newest .ssp file
+
+If AUTH_TOKEN is set, every endpoint except / needs the X-Token header.
 """
-import os, json, time, zipfile, shutil, subprocess, tempfile, threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import concurrent.futures as cf
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "10000"))
 MAX_PER_PACK = 30
@@ -19,6 +29,7 @@ CLIP = 10.0
 SIZE = 512
 ATTEMPTS = [(CLIP, 6, 4), (CLIP, 4, 2), (6.0, 4, 2)]
 LIMIT_BYTES = 490 * 1024
+WORKERS = int(os.environ.get("WORKERS", "4"))
 
 TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TG_ADMIN_ID", "").strip()
@@ -29,7 +40,6 @@ PACK_DIR = os.environ.get("PACK_DIR", "/tmp/packs")
 MAX_PACKS = int(os.environ.get("MAX_PACKS", "10"))
 PACK_LOCK = threading.Lock()
 LAST_PACK = {"path": None}
-
 os.makedirs(PACK_DIR, exist_ok=True)
 
 try:
@@ -40,9 +50,10 @@ except Exception:
     FFMPEG, FFPROBE = "ffmpeg", "ffprobe"
 
 
-def dur(p):
+# --------------------------------------------------------------------------- media
+def dur(path):
     try:
-        out = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p],
+        out = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
                              capture_output=True, text=True).stdout.strip()
         return float(out)
     except Exception:
@@ -51,7 +62,7 @@ def dur(p):
 
 def download(url, path):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=90) as r, open(path, "wb") as f:
+    with urllib.request.urlopen(req, timeout=120) as r, open(path, "wb") as f:
         shutil.copyfileobj(r, f)
     return os.path.getsize(path) > 1000
 
@@ -64,7 +75,8 @@ def clip_times(total):
     if d < 60:
         starts = [0.0, d / 2 - CLIP / 2, d - CLIP]
     elif d <= 180:
-        starts = [60.0, d / 2 - CLIP / 2, d - 70.0]
+        first = 60.0 if d - CLIP >= 60.0 else max(0.0, d - CLIP)
+        starts = [first, d / 2 - CLIP / 2, d - 70.0]
     else:
         starts = [120.0, d / 2 - CLIP / 2, d - 130.0]
     out = []
@@ -78,10 +90,10 @@ def clip_times(total):
     return sorted(out)
 
 
-def _encode_webp(src, start, dur, fps, q, out):
+def _encode_webp(src, start, length, fps, q, out):
     vf = ("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:"
           "color=black@0,format=rgba,fps=%d" % (SIZE, SIZE, SIZE, SIZE, fps))
-    r = subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", src, "-vf", vf,
+    r = subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(length), "-i", src, "-vf", vf,
                         "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", str(q), "-loop", "0", out],
                        capture_output=True)
     return r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0
@@ -93,31 +105,29 @@ def make_clip(src, start, work, idx):
     opus = os.path.join(work, "sounds", "%04d.opus" % idx)
     chosen = None
     best = None
-    for dur, fps, q in ATTEMPTS:
-        if not _encode_webp(src, start, dur, fps, q, webp):
+    for length, fps, q in ATTEMPTS:
+        if not _encode_webp(src, start, length, fps, q, webp):
             continue
         size = os.path.getsize(webp)
-        print("[clip] %04d dur=%.0fs fps=%d q=%d size=%.1fKB" % (idx, dur, fps, q, size / 1024.0), flush=True)
+        print("[clip] %04d dur=%.0fs fps=%d q=%d size=%.1fKB" % (idx, length, fps, q, size / 1024.0), flush=True)
         if best is None or size < best[0]:
-            best = (size, dur, fps, q)
+            best = (size, length, fps, q)
         if size <= LIMIT_BYTES:
-            chosen = (size, dur, fps, q)
+            chosen = (size, length, fps, q)
             break
     if not chosen and best:
-        size, dur, fps, q = best
-        if _encode_webp(src, start, dur, fps, q, webp):
+        size, length, fps, q = best
+        if _encode_webp(src, start, length, fps, q, webp):
             chosen = best
             print("[clip] %04d kept smallest (%.1fKB)" % (idx, size / 1024.0), flush=True)
     if not chosen:
-        return False
-    dur = chosen[1]
-    subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(dur), "-i", src, "-vn",
+        return None
+    subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(chosen[1]), "-i", src, "-vn",
                     "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "24k", opus], capture_output=True)
-    return True
+    return idx
 
 
 def make_tray(webp_path, out_png):
-    """First frame of the animated webp -> 96x96 PNG (ffmpeg cannot decode animated webp)."""
     try:
         from PIL import Image
     except Exception:
@@ -128,8 +138,7 @@ def make_tray(webp_path, out_png):
             im.seek(0)
         except Exception:
             pass
-        im = im.convert("RGBA").resize((96, 96), Image.LANCZOS)
-        im.save(out_png, "PNG", optimize=True)
+        im.convert("RGBA").resize((96, 96), Image.LANCZOS).save(out_png, "PNG", optimize=True)
         return os.path.exists(out_png)
     except Exception as e:
         print("[tray] pil failed: %s" % str(e)[:120], flush=True)
@@ -144,36 +153,38 @@ def _blank_tray(out_png):
         pass
 
 
-def build_pack(work, out_path, name):
-    n = len(os.listdir(os.path.join(work, "stickers")))
-    json.dump({"format": "ssp", "version": 1, "name": name, "author": "01093596527", "isAnimated": True,
-               "stickerCount": n, "createdAt": int(time.time() * 1000)},
-              open(os.path.join(work, "ssp.json"), "w"), ensure_ascii=False)
+def build_pack(work, out_path, name, indices):
+    n = len(indices)
+    with open(os.path.join(work, "ssp.json"), "w") as fh:
+        json.dump({"format": "ssp", "version": 1, "name": name, "author": "01093596527", "isAnimated": True,
+                   "stickerCount": n, "createdAt": int(time.time() * 1000)}, fh, ensure_ascii=False)
     tray = os.path.join(work, "tray.png")
-    if not make_tray(os.path.join(work, "stickers", "0001.webp"), tray):
-        subprocess.run([FFMPEG, "-v", "error", "-y", "-i", os.path.join(work, "stickers", "0001.webp"),
-                        "-vframes", "1", "-vf", "scale=96:96", tray], capture_output=True)
-    if not os.path.exists(tray) or os.path.getsize(tray) > 200 * 1024:
+    first = os.path.join(work, "stickers", "%04d.webp" % indices[0])
+    if not make_tray(first, tray) or not os.path.exists(tray) or os.path.getsize(tray) > 200 * 1024:
         _blank_tray(tray)
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_STORED) as z:
-        for root, _, files in os.walk(work):
-            for f in files:
-                full = os.path.join(root, f)
-                z.write(full, os.path.relpath(full, work))
+        z.write(os.path.join(work, "ssp.json"), "ssp.json")
+        z.write(tray, "tray.png")
+        for i in indices:
+            z.write(os.path.join(work, "stickers", "%04d.webp" % i), "stickers/%04d.webp" % i)
+            opus = os.path.join(work, "sounds", "%04d.opus" % i)
+            if os.path.exists(opus):
+                z.write(opus, "sounds/%04d.opus" % i)
     return n
 
 
+# --------------------------------------------------------------------------- storage / telegram
 def send_doc(path, caption):
-    """Send a pack to the configured Telegram chat. Never logs the token."""
     if not SEND_ENABLED:
         return {"ok": False, "skipped": True}
     boundary = "----x" + str(int(time.time() * 1000))
     body = b""
     for k, v in (("chat_id", CHAT_ID), ("caption", caption)):
         body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, k, v)).encode()
-    with open(path, "rb") as f:
-        data = f.read()
-    body += ("--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n" % (boundary, os.path.basename(path))).encode()
+    with open(path, "rb") as fh:
+        data = fh.read()
+    body += ("--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\n"
+             "Content-Type: application/octet-stream\r\n\r\n" % (boundary, os.path.basename(path))).encode()
     body += data + ("\r\n--%s--\r\n" % boundary).encode()
     req = urllib.request.Request("https://api.telegram.org/bot%s/sendDocument" % TOKEN, data=body,
                                  headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary})
@@ -213,8 +224,7 @@ def _next_pack_path():
                     nums.append(int(f[5:-4]))
                 except Exception:
                     pass
-        idx = (max(nums) + 1) if nums else 1
-        return os.path.join(PACK_DIR, "pack_%d.ssp" % idx)
+        return os.path.join(PACK_DIR, "pack_%d.ssp" % ((max(nums) + 1) if nums else 1))
 
 
 def _prune_packs():
@@ -228,7 +238,6 @@ def _prune_packs():
 
 
 def store_pack(tmp_path):
-    """Move a built .ssp into PACK_DIR, prune old ones, remember it as the latest."""
     dest = _next_pack_path()
     shutil.move(tmp_path, dest)
     with PACK_LOCK:
@@ -237,65 +246,70 @@ def store_pack(tmp_path):
     return dest
 
 
+# --------------------------------------------------------------------------- pipeline
 def run(urls):
+    t_start = time.time()
     work_root = tempfile.mkdtemp()
-    stats = {"videos": 0, "clips": 0, "packs": 0, "failed": 0, "names": []}
-    work = tempfile.mkdtemp()
+    work = os.path.join(work_root, "work")
     os.makedirs(os.path.join(work, "stickers"))
     os.makedirs(os.path.join(work, "sounds"))
-    count = 0
+    stats = {"videos": 0, "clips": 0, "packs": 0, "failed": 0, "names": [], "seconds": 0}
 
-    def flush_pack():
-        nonlocal work, count
-        tmp = os.path.join(work_root, "pack_tmp_%d.ssp" % int(time.time() * 1000))
-        build_pack(work, tmp, "ملصقات %d" % (len(stats["names"]) + 1))
+    def fetch(i, u):
+        path = os.path.join(work_root, "v%03d.mp4" % i)
+        try:
+            return path if download(u, path) else None
+        except Exception:
+            return None
+
+    videos = []
+    with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        futures = [pool.submit(fetch, i, u) for i, u in enumerate(urls, 1)]
+        for fut in cf.as_completed(futures):
+            got = fut.result()
+            if got:
+                videos.append(got)
+            else:
+                stats["failed"] += 1
+    stats["videos"] = len(videos)
+
+    jobs = []
+    idx = 0
+    for v in videos:
+        for start in clip_times(dur(v)):
+            idx += 1
+            jobs.append((v, start, idx))
+
+    done = []
+    with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        futures = [pool.submit(make_clip, v, s, work, i) for v, s, i in jobs]
+        for fut in cf.as_completed(futures):
+            got = fut.result()
+            if got:
+                done.append(got)
+    done.sort()
+    stats["clips"] = len(done)
+
+    for chunk_start in range(0, len(done), MAX_PER_PACK):
+        chunk = done[chunk_start:chunk_start + MAX_PER_PACK]
+        if not chunk:
+            continue
+        tmp = os.path.join(work_root, "pack_tmp_%d_%d.ssp" % (int(time.time() * 1000), chunk_start))
+        build_pack(work, tmp, "ملصقات %d" % (stats["packs"] + 1), chunk)
         dest = store_pack(tmp)
         stats["names"].append(os.path.basename(dest))
         stats["packs"] += 1
         send_doc(dest, "باكج ملصقات بصوت")
-        shutil.rmtree(work, ignore_errors=True)
-        work = tempfile.mkdtemp()
-        os.makedirs(os.path.join(work, "stickers"))
-        os.makedirs(os.path.join(work, "sounds"))
-        count = 0
 
-    try:
-        for i, u in enumerate(urls, 1):
-            v = os.path.join(work_root, "v%03d.mp4" % i)
-            try:
-                if not download(u, v):
-                    stats["failed"] += 1
-                    continue
-            except Exception:
-                stats["failed"] += 1
-                continue
-            stats["videos"] += 1
-            for t in clip_times(dur(v)):
-                if count >= MAX_PER_PACK:
-                    flush_pack()
-                if make_clip(v, t, work, count + 1):
-                    count += 1
-                    stats["clips"] += 1
-            try:
-                os.remove(v)
-            except Exception:
-                pass
-        if count:
-            flush_pack()
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-        shutil.rmtree(work_root, ignore_errors=True)
+    stats["seconds"] = round(time.time() - t_start, 1)
+    shutil.rmtree(work_root, ignore_errors=True)
     return stats
 
 
+# --------------------------------------------------------------------------- http
 class H(BaseHTTPRequestHandler):
     def _allowed(self):
-        if not AUTH_TOKEN:
-            return True
-        return self.headers.get("X-Token", "") == AUTH_TOKEN
-
-    def _deny(self):
-        self._send_json(401, {"error": "unauthorized", "hint": "send X-Token header"})
+        return not AUTH_TOKEN or self.headers.get("X-Token", "") == AUTH_TOKEN
 
     def _send_json(self, code, payload):
         body = json.dumps(payload, ensure_ascii=False).encode()
@@ -307,8 +321,8 @@ class H(BaseHTTPRequestHandler):
 
     def _send_pack(self, path):
         try:
-            with open(path, "rb") as f:
-                data = f.read()
+            with open(path, "rb") as fh:
+                data = fh.read()
         except Exception:
             self._send_json(404, {"error": "not found"})
             return
@@ -328,14 +342,12 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(b"ok")
             return
         if not self._allowed():
-            self._deny()
+            self._send_json(401, {"error": "unauthorized", "hint": "send X-Token header"})
             return
         if path == "/packs":
             files = _pack_files()
-            self._send_json(200, {"count": len(files),
-                                  "max_packs": MAX_PACKS,
-                                  "packs": [{"name": os.path.basename(p),
-                                             "size": os.path.getsize(p),
+            self._send_json(200, {"count": len(files), "max_packs": MAX_PACKS,
+                                  "packs": [{"name": os.path.basename(p), "size": os.path.getsize(p),
                                              "modified": int(os.path.getmtime(p))} for p in files]})
             return
         if path == "/last":
@@ -363,7 +375,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self._allowed():
-            self._deny()
+            self._send_json(401, {"error": "unauthorized", "hint": "send X-Token header"})
             return
         if self.path.split("?")[0] != "/make":
             self._send_json(404, {"error": "not found"})
@@ -378,13 +390,12 @@ class H(BaseHTTPRequestHandler):
         if not isinstance(urls, list) or not urls:
             self._send_json(400, {"error": "urls required"})
             return
-        out = {"status": "started", "count": len(urls)}
         threading.Thread(target=lambda: print(run(urls), flush=True), daemon=True).start()
-        self._send_json(200, out)
+        self._send_json(200, {"status": "started", "count": len(urls)})
 
     def log_message(self, *a):
         pass
 
 
-print("sticker service on :%d (packs: %s, max %d)" % (PORT, PACK_DIR, MAX_PACKS), flush=True)
+print("sticker service on :%d (workers=%d, packs: %s, max %d)" % (PORT, WORKERS, PACK_DIR, MAX_PACKS), flush=True)
 ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
