@@ -11,6 +11,9 @@ on:
       per_job:
         description: "links per job (60 links = 6 packs)"
         default: "60"
+permissions:
+  contents: write
+
 jobs:
   setup:
     runs-on: ubuntu-latest
@@ -64,7 +67,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: chunk-${{ matrix.chunk }}-pack
-          path: out/*.ssp
+          path: |
+            out/*.ssp
+            out/stats_*.json
           if-no-files-found: warn
           retention-days: 2
 
