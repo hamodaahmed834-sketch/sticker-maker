@@ -2,17 +2,35 @@ name: batch
 on:
   workflow_dispatch:
     inputs:
-      chunks:
-        description: "how many chunks to run (10 links per chunk = 1 pack)"
-        default: "10"
+      links:
+        description: "base64 of the links (one url per line); zlib-compressed is fine"
+        required: true
+      jobs:
+        description: "how many parallel jobs"
+        default: "20"
+      per_job:
+        description: "links per job (60 links = 6 packs)"
+        default: "60"
 jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          JOBS: ${{ inputs.jobs }}
+        run: |
+          python -c "import json,os;n=int(os.environ['JOBS']);print('matrix='+json.dumps(list(range(1,n+1))))" >> $GITHUB_OUTPUT
+
   batch:
+    needs: setup
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       max-parallel: 20
       matrix:
-        chunk: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        chunk: ${{ fromJson(needs.setup.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
       - name: deps
@@ -20,13 +38,27 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
           python -m pip install -q Pillow imageio-ffmpeg
+      - name: write links.txt from the dispatch input
+        env:
+          LINKS_B64: ${{ inputs.links }}
+        run: |
+          python - <<'PY'
+          import base64, os, zlib
+          raw = base64.b64decode(os.environ["LINKS_B64"])
+          try:
+              raw = zlib.decompress(raw)
+          except Exception:
+              pass
+          open("links.txt", "wb").write(raw)
+          print("links in input:", raw.count(b"\n"))
+          PY
       - name: run chunk
         env:
           WORKERS: "4"
           NTFY_TOPIC: "sticker-packs-ahmed-8f3k2q9x7d"
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
-        run: python -u batch.py ${{ matrix.chunk }} 10
+        run: python -u batch.py ${{ matrix.chunk }} ${{ inputs.per_job }}
       - name: upload pack as artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -42,17 +74,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: deps
-        run: python -m pip install -q Pillow imageio-ffmpeg
       - name: download all packs
         uses: actions/download-artifact@v4
         with:
           path: all-packs
           pattern: chunk-*-pack
           merge-multiple: true
-      - name: zip and upload to gofile
+      - name: zip 100 packs per file and upload to gofile
         env:
           NTFY_TOPIC: "sticker-packs-ahmed-8f3k2q9x7d"
         run: |
-          ls -la all-packs || true
+          ls all-packs | wc -l
           python -u batch.py zip
