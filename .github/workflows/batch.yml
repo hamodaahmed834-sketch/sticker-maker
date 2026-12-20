@@ -68,10 +68,10 @@ jobs:
         with:
           name: chunk-${{ matrix.chunk }}-pack
           path: |
-            out/*.ssp
             out/stats_*.json
+            out/link_*.txt
           if-no-files-found: warn
-          retention-days: 2
+          retention-days: 1
 
   bundle:
     needs: batch
@@ -85,7 +85,7 @@ jobs:
           path: all-packs
           pattern: chunk-*-pack
           merge-multiple: true
-      - name: zip 100 packs per file and upload to gofile
+      - name: collect the job zip links and update the manifest
         env:
           NTFY_TOPIC: "sticker-packs-ahmed-8f3k2q9x7d"
         run: |
