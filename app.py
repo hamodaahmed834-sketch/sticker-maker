@@ -10,6 +10,7 @@ optionally sends them to a Telegram chat.
 
 If AUTH_TOKEN is set, every endpoint except / needs the X-Token header.
 """
+import base64
 import concurrent.futures as cf
 import json
 import os
@@ -27,7 +28,7 @@ PORT = int(os.environ.get("PORT", "10000"))
 MAX_PER_PACK = 30
 CLIP = 10.0
 SIZE = 512
-ATTEMPTS = [(CLIP, 6, 4), (CLIP, 4, 2), (6.0, 4, 2)]
+ATTEMPTS = [(CLIP, 4, 4), (CLIP, 4, 2), (6.0, 4, 2)]
 LIMIT_BYTES = 490 * 1024
 WORKERS = int(os.environ.get("WORKERS", "4"))
 
@@ -145,12 +146,26 @@ def make_tray(webp_path, out_png):
         return False
 
 
+FALLBACK_TRAY_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAAO0lEQVR42u3BMQEAAADCoPVPbQhfoAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgNcAkGAAAXyEu2cAAAAASUVORK5CYII="
+)
+
+
 def _blank_tray(out_png):
     try:
         from PIL import Image
         Image.new("RGBA", (96, 96), (0, 0, 0, 0)).save(out_png, "PNG")
+        if os.path.exists(out_png):
+            return True
     except Exception:
         pass
+    try:
+        with open(out_png, "wb") as fh:
+            fh.write(base64.b64decode(FALLBACK_TRAY_PNG))
+        return os.path.exists(out_png)
+    except Exception:
+        return False
 
 
 def build_pack(work, out_path, name, indices):
@@ -161,10 +176,13 @@ def build_pack(work, out_path, name, indices):
     tray = os.path.join(work, "tray.png")
     first = os.path.join(work, "stickers", "%04d.webp" % indices[0])
     if not make_tray(first, tray) or not os.path.exists(tray) or os.path.getsize(tray) > 200 * 1024:
-        _blank_tray(tray)
+        if not _blank_tray(tray):
+            subprocess.run([FFMPEG, "-v", "error", "-y", "-i", first, "-vframes", "1",
+                            "-vf", "scale=96:96", tray], capture_output=True)
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_STORED) as z:
         z.write(os.path.join(work, "ssp.json"), "ssp.json")
-        z.write(tray, "tray.png")
+        if os.path.exists(tray):
+            z.write(tray, "tray.png")
         for i in indices:
             z.write(os.path.join(work, "stickers", "%04d.webp" % i), "stickers/%04d.webp" % i)
             opus = os.path.join(work, "sounds", "%04d.opus" % i)
