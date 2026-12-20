@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import zipfile
 import concurrent.futures as cf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,6 +91,35 @@ def zerox0_upload(path):
     if not link.startswith("http"):
         raise RuntimeError("0x0: %s" % (out.stdout or out.stderr)[:200])
     return link
+
+
+def telegram_send(path, caption):
+    token = os.environ.get("TG_BOT_TOKEN", "").strip()
+    chat = os.environ.get("TG_ADMIN_ID", "").strip()
+    if not token or not chat:
+        return None
+    boundary = "----t" + str(int(time.time() * 1000))
+    body = b""
+    for k, v in (("chat_id", chat), ("caption", caption)):
+        body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, k, v)).encode()
+    body += ("--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\n"
+             "Content-Type: application/octet-stream\r\n\r\n" % (boundary, os.path.basename(path))).encode()
+    body += open(path, "rb").read() + ("\r\n--%s--\r\n" % boundary).encode()
+    req = urllib.request.Request("https://api.telegram.org/bot%s/sendDocument" % token, data=body,
+                                 headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        ok = json.loads(r.read().decode()).get("ok")
+    return "https://t.me/c/%s" % chat if ok else None
+
+
+def handle_pack(path, num, n):
+    """artifact is uploaded by the workflow; telegram is the fallback channel."""
+    link = None
+    try:
+        link = telegram_send(path, "باكج ملصقات %d - %d ملصق" % (num, n))
+    except Exception as e:
+        log("telegram failed: %s" % str(e)[:120])
+    return ("telegram" if link else "artifact"), (link or os.path.basename(path))
 
 
 def upload(path):
@@ -218,7 +248,33 @@ def report_out(links, npacks, nstickers, chunk_id="?"):
             time.sleep(2)
 
 
+def bundle():
+    """final job: zip every downloaded pack into packs.zip and upload it once."""
+    root = os.path.join(HERE, "all-packs")
+    files = []
+    for dirpath, _, names in os.walk(root):
+        for nm in names:
+            if nm.endswith(".ssp"):
+                files.append(os.path.join(dirpath, nm))
+    files.sort()
+    log("bundling %d packs" % len(files))
+    if not files:
+        print("ZIP_LINK none (no packs)", flush=True)
+        return
+    zpath = os.path.join(HERE, "packs.zip")
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+        for f in files:
+            z.write(f, os.path.basename(f))
+    log("packs.zip built: %.1fMB" % (os.path.getsize(zpath) / 1048576.0))
+    how, link = upload(zpath)
+    print("ZIP_LINK %s (%s) packs=%d" % (link, how, len(files)), flush=True)
+    report_out([link], len(files), 0, "bundle")
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "zip":
+        bundle()
+        return
     idx = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     size = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
     all_links = [l.strip() for l in open(os.path.join(HERE, "links.txt")) if l.strip() and not l.strip().startswith("#")]
@@ -231,7 +287,8 @@ def main():
         print("LINKS_JSON []", flush=True)
         return
 
-    pack_dir = tempfile.mkdtemp(prefix="packs_")
+    pack_dir = os.path.join(HERE, "out")
+    os.makedirs(pack_dir, exist_ok=True)
     pending = []            # list of (videodir, clipidx)
     packs = []
     lock = threading.Lock()
@@ -257,13 +314,13 @@ def main():
                 shutil.copyfile(op, os.path.join(work, "sounds", "%04d.opus" % n))
             indices.append(n)
         num = len(packs) + 1
-        out = os.path.join(pack_dir, "pack_%d.ssp" % num)
+        out = os.path.join(pack_dir, "chunk%02d_pack%d.ssp" % (idx, num))
         n = build_pack(work, out, "ملصقات %d" % num, indices)
         shutil.rmtree(work, ignore_errors=True)
         for vd, _ in batch:
             shutil.rmtree(vd, ignore_errors=True)
         log("pack %d built: %d stickers, %.1fMB" % (num, n, os.path.getsize(out) / 1048576.0))
-        fut = upload_pool.submit(upload, out)
+        fut = upload_pool.submit(handle_pack, out, num, n)
         packs.append((num, n, out, fut))
 
     with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
@@ -281,6 +338,17 @@ def main():
                 flush()
     flush(force=True)
     upload_pool.shutdown(wait=True)
+
+    if os.environ.get("ZIP_MODE") == "1" and packs:
+        zpath = os.path.join(pack_dir, "chunk%02d_%dpacks.zip" % (idx, len(packs)))
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+            for num, n, out, fut in packs:
+                z.write(out, os.path.basename(out))
+        log("zip built: %s (%.1fMB)" % (zpath, os.path.getsize(zpath) / 1048576.0))
+        how, link = upload(zpath)
+        print("ZIP_LINK %s (%s) packs=%d stickers=%d" % (link, how, len(packs), sum(p[1] for p in packs)), flush=True)
+        report_out([link], len(packs), sum(p[1] for p in packs), idx)
+        return
 
     log("=== RESULTS ===")
     total_stickers = 0
