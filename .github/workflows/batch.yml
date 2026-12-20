@@ -1,0 +1,28 @@
+name: batch
+on:
+  workflow_dispatch:
+    inputs:
+      chunks:
+        description: "number of chunk files to run (chunks/chunk_01.txt .. chunk_NN.txt)"
+        default: "10"
+jobs:
+  batch:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        chunk: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install -q Pillow imageio-ffmpeg
+      - name: run chunk
+        env:
+          WORKERS: "4"
+        run: |
+          echo "chunk ${{ matrix.chunk }}"
+          python -u batch.py ${{ matrix.chunk }} 1000
