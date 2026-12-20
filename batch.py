@@ -473,6 +473,8 @@ def main():
         json.dump(stats, fh)
     with open(os.path.join(pack_dir, "link_%02d.txt" % idx), "w") as fh:
         fh.write(zip_link or "")
+    with open(os.path.join(pack_dir, "link_id_%02d.txt" % idx), "w") as fh:
+        fh.write(zip_link.rstrip("/").rsplit("/", 1)[-1] if zip_link else "")
     print("STATS_JSON " + json.dumps(stats), flush=True)
     print("LINKS_JSON " + json.dumps(links), flush=True)
     report_out(links, len(packs), total_stickers, idx)
