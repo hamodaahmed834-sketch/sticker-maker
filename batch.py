@@ -69,7 +69,7 @@ def _post_file(url, path, field="file"):
     req = urllib.request.Request(url, data=body,
                                  headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary,
                                           "User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=600) as r:
+    with urllib.request.urlopen(req, timeout=900) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
@@ -249,7 +249,7 @@ def report_out(links, npacks, nstickers, chunk_id="?"):
 
 
 def bundle():
-    """final job: zip the downloaded packs, 100 per zip, and upload each zip once."""
+    """final job: zip the downloaded packs 10 per file and upload every zip."""
     root = os.path.join(HERE, "all-packs")
     files = []
     for dirpath, _, names in os.walk(root):
@@ -261,21 +261,32 @@ def bundle():
     if not files:
         print("ZIP_LINK none (no packs)", flush=True)
         return
+    groups = [files[i:i + 10] for i in range(0, len(files), 10)]
+    log("%d zip groups of <=10 packs" % len(groups))
     links = []
-    total = 0
-    for gi in range(0, len(files), 100):
-        group = files[gi:gi + 100]
-        zpath = os.path.join(HERE, "packs_%02d.zip" % (gi // 100 + 1))
+
+    def do_group(args):
+        gi, group = args
+        zpath = os.path.join(HERE, "packs_%02d.zip" % gi)
         with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
             for f in group:
                 z.write(f, os.path.basename(f))
-        log("%s built: %d packs, %.1fMB" % (os.path.basename(zpath), len(group), os.path.getsize(zpath) / 1048576.0))
+        mb = os.path.getsize(zpath) / 1048576.0
+        log("zip %02d built: %d packs, %.1fMB" % (gi, len(group), mb))
         how, link = upload(zpath)
-        print("ZIP_LINK %s (%s) packs=%d" % (link, how, len(group)), flush=True)
-        if link:
-            links.append(link)
-        total += len(group)
-    report_out(links, total, 0, "bundle")
+        print("ZIP_LINK %s (%s) packs=%d size=%.1fMB" % (link, how, len(group), mb), flush=True)
+        try:
+            os.remove(zpath)
+        except Exception:
+            pass
+        return link, len(group)
+
+    with cf.ThreadPoolExecutor(max_workers=3) as pool:
+        for link, n in pool.map(do_group, list(enumerate(groups, 1))):
+            if link:
+                links.append(link)
+    log("uploaded %d/%d zips" % (len(links), len(groups)))
+    report_out(links, len(files), 0, "bundle")
 
 
 def main():
