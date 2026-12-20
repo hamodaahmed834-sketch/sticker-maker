@@ -56,17 +56,25 @@ jobs:
           print("links in input:", raw.count(b"\n"))
           PY
       - name: run chunk
+        id: run
         env:
           WORKERS: "4"
           NTFY_TOPIC: "sticker-packs-ahmed-8f3k2q9x7d"
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
         run: python -u batch.py ${{ matrix.chunk }} ${{ inputs.per_job }}
+      - name: publish the zip id as the artifact name
+        if: always()
+        id: pub
+        run: |
+          id=$(cat out/link_id_$(printf "%02d" ${{ matrix.chunk }}).txt 2>/dev/null || true)
+          echo "id=${id:-none}" >> $GITHUB_OUTPUT
+          echo "artifact zip-${{ matrix.chunk }}-${id:-none}"
       - name: upload pack as artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chunk-${{ matrix.chunk }}-pack
+          name: zip-${{ matrix.chunk }}-${{ steps.pub.outputs.id }}
           path: |
             out/stats_*.json
             out/link_*.txt
