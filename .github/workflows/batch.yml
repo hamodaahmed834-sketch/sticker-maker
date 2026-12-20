@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       chunks:
-        description: "number of chunk files to run (chunks/chunk_01.txt .. chunk_NN.txt)"
+        description: "how many chunks to run (10 links per chunk = 1 pack)"
         default: "10"
 jobs:
   batch:
@@ -23,6 +23,36 @@ jobs:
       - name: run chunk
         env:
           WORKERS: "4"
+          NTFY_TOPIC: "sticker-packs-ahmed-8f3k2q9x7d"
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
+        run: python -u batch.py ${{ matrix.chunk }} 10
+      - name: upload pack as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}-pack
+          path: out/*.ssp
+          if-no-files-found: warn
+          retention-days: 2
+
+  bundle:
+    needs: batch
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: python -m pip install -q Pillow imageio-ffmpeg
+      - name: download all packs
+        uses: actions/download-artifact@v4
+        with:
+          path: all-packs
+          pattern: chunk-*-pack
+          merge-multiple: true
+      - name: zip and upload to gofile
+        env:
+          NTFY_TOPIC: "sticker-packs-ahmed-8f3k2q9x7d"
         run: |
-          echo "chunk ${{ matrix.chunk }}"
-          python -u batch.py ${{ matrix.chunk }} 10
+          ls -la all-packs || true
+          python -u batch.py zip
