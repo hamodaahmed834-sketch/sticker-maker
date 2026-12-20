@@ -17,12 +17,12 @@ PORT = int(os.environ.get("PORT", "10000"))
 MAX_PER_PACK = 30
 CLIP = 10.0
 SIZE = 512
-QUALITY_STEPS = [(8, 8), (8, 5), (6, 5), (5, 2), (4, 2)]
-DURATIONS = [CLIP, 8.0, 6.0]
+ATTEMPTS = [(CLIP, 6, 4), (CLIP, 4, 2), (6.0, 4, 2)]
 LIMIT_BYTES = 480 * 1024
 
 TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TG_ADMIN_ID", "").strip()
+AUTH_TOKEN = os.environ.get("AUTH_TOKEN", "").strip()
 SEND_ENABLED = bool(TOKEN and CHAT_ID) and os.environ.get("SEND_TO_TELEGRAM", "1") != "0"
 
 PACK_DIR = os.environ.get("PACK_DIR", "/tmp/packs")
@@ -77,27 +77,20 @@ def _encode_webp(src, start, dur, fps, q, out):
 
 
 def make_clip(src, start, work, idx):
-    """Adaptive encode: (fps,q) ladder, then shorter clips, until the sticker fits WhatsApp's budget.
-
-    A clip is never dropped: if no step gets under LIMIT_BYTES the smallest encode is kept.
-    """
+    """Fast adaptive encode: at most 3 attempts, never drops a clip."""
     webp = os.path.join(work, "stickers", "%04d.webp" % idx)
     opus = os.path.join(work, "sounds", "%04d.opus" % idx)
     chosen = None
     best = None
-    for dur in DURATIONS:
-        steps = QUALITY_STEPS if dur >= CLIP - 0.01 else QUALITY_STEPS[-2:]
-        for fps, q in steps:
-            if not _encode_webp(src, start, dur, fps, q, webp):
-                continue
-            size = os.path.getsize(webp)
-            print("[clip] %04d dur=%.0fs fps=%d q=%d size=%.1fKB" % (idx, dur, fps, q, size / 1024.0), flush=True)
-            if best is None or size < best[0]:
-                best = (size, dur, fps, q)
-            if size <= LIMIT_BYTES:
-                chosen = (size, dur, fps, q)
-                break
-        if chosen:
+    for dur, fps, q in ATTEMPTS:
+        if not _encode_webp(src, start, dur, fps, q, webp):
+            continue
+        size = os.path.getsize(webp)
+        print("[clip] %04d dur=%.0fs fps=%d q=%d size=%.1fKB" % (idx, dur, fps, q, size / 1024.0), flush=True)
+        if best is None or size < best[0]:
+            best = (size, dur, fps, q)
+        if size <= LIMIT_BYTES:
+            chosen = (size, dur, fps, q)
             break
     if not chosen and best:
         size, dur, fps, q = best
@@ -285,6 +278,14 @@ def run(urls):
 
 
 class H(BaseHTTPRequestHandler):
+    def _allowed(self):
+        if not AUTH_TOKEN:
+            return True
+        return self.headers.get("X-Token", "") == AUTH_TOKEN
+
+    def _deny(self):
+        self._send_json(401, {"error": "unauthorized", "hint": "send X-Token header"})
+
     def _send_json(self, code, payload):
         body = json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(code)
@@ -314,6 +315,9 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain")
             self.end_headers()
             self.wfile.write(b"ok")
+            return
+        if not self._allowed():
+            self._deny()
             return
         if path == "/packs":
             files = _pack_files()
@@ -347,6 +351,9 @@ class H(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        if not self._allowed():
+            self._deny()
+            return
         if self.path.split("?")[0] != "/make":
             self._send_json(404, {"error": "not found"})
             return
