@@ -25,4 +25,4 @@ jobs:
           WORKERS: "4"
         run: |
           echo "chunk ${{ matrix.chunk }}"
-          python -u batch.py ${{ matrix.chunk }} 1000
+          python -u batch.py ${{ matrix.chunk }} 10
