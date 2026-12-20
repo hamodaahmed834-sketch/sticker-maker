@@ -26,14 +26,29 @@ _src = _src.split("# -----------------------------------------------------------
 ns = {"__name__": "appmedia"}
 exec(compile(_src, "app.py", "exec"), ns)
 
-download = ns["download"]
+def _download(url, path):
+    """download with browser-ish headers; Twitter CDN 403s plain requests from datacenters."""
+    import urllib.request as _u
+    req = _u.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+        "Referer": "https://x.com/",
+        "Accept": "*/*",
+    })
+    with _u.urlopen(req, timeout=120) as r, open(path, "wb") as f:
+        shutil.copyfileobj(r, f)
+    return os.path.getsize(path) > 1000
+
+
+download = _download
 dur = ns["dur"]
 clip_times = ns["clip_times"]
 make_clip = ns["make_clip"]
 build_pack = ns["build_pack"]
 MAX_PER_PACK = ns["MAX_PER_PACK"]
+CLIP = ns["CLIP"]
+LIMIT_BYTES = ns["LIMIT_BYTES"]
+FFMPEG = ns["FFMPEG"]
 # fps stays 12; only webp quality steps down until the clip fits the 490KB sticker cap
-ns["ATTEMPTS"] = [(ns["CLIP"], 12, 70), (ns["CLIP"], 12, 30), (ns["CLIP"], 12, 15)]
 WORKERS = int(os.environ.get("WORKERS", "4"))
 T0 = time.time()
 
@@ -89,6 +104,75 @@ def upload(path):
 
 
 # --------------------------------------------------------------------------- pipeline
+def plan_clips(total):
+    """Ahmed's clip rule, plus: a video shorter than one clip still yields a sticker."""
+    d = float(total)
+    if d <= 0.2:
+        return []
+    if d < CLIP:
+        return [(0.0, round(d, 2))]
+    if d < 20.0:
+        return [(0.0, CLIP), (round(d - CLIP, 2), CLIP)]
+    if d < 60.0:
+        starts = [0.0, d / 2 - CLIP / 2, d - CLIP]
+    elif d <= 180.0:
+        first = 60.0 if d - CLIP >= 60.0 else max(0.0, d - CLIP)
+        starts = [first, d / 2 - CLIP / 2, d - 70.0]
+    else:
+        starts = [120.0, d / 2 - CLIP / 2, d - 130.0]
+    out = []
+    for st in starts:
+        st = max(0.0, round(st, 2))
+        if st + CLIP > d + 0.01:
+            st = max(0.0, round(d - CLIP, 2))
+        if any(abs(st - o[0]) < 1.0 for o in out):
+            continue
+        out.append((st, CLIP))
+    return out
+
+
+_ENC = ns["_encode_webp"]
+
+
+def encode_clip(src, start, length, work, idx):
+    """Encode one sticker. Quality steps down until it fits 490KB, then the
+    length drops to 8s. fps stays 12 throughout. Never gives up while a file exists."""
+    webp = os.path.join(work, "stickers", "%04d.webp" % idx)
+    opus = os.path.join(work, "sounds", "%04d.opus" % idx)
+    lengths = [length] if length <= 8.0 else [length, 8.0]
+    best = None
+    for L in lengths:
+        q = 70
+        for attempt in range(7):
+            if not _ENC(src, start, L, 12, q, webp):
+                break
+            size = os.path.getsize(webp)
+            if best is None or size < best[0]:
+                best = (size, L, q)
+            if size <= LIMIT_BYTES:
+                best = (size, L, q)
+                break
+            if attempt == 0:
+                q = max(4, min(int(70 * (LIMIT_BYTES / float(size)) ** 0.9), 60))
+            else:
+                q = max(4, int(q * 0.6))
+            if q <= 4 and attempt > 1:
+                _ENC(src, start, L, 12, 4, webp)
+                size = os.path.getsize(webp)
+                if best is None or size < best[0]:
+                    best = (size, L, 4)
+                break
+        if best and best[0] <= LIMIT_BYTES:
+            break
+    if not best:
+        return None
+    size, L, q = best
+    print("[clip] %04d start=%.1f len=%.1f q=%d size=%.1fKB" % (idx, start, L, q, size / 1024.0), flush=True)
+    subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(start), "-t", str(L), "-i", src, "-vn",
+                    "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "24k", opus], capture_output=True)
+    return idx
+
+
 def make_video_clips(url, idx):
     """download one video and encode its clips into its own temp dir."""
     d = tempfile.mkdtemp(prefix="v%03d_" % idx)
@@ -101,16 +185,16 @@ def make_video_clips(url, idx):
     except Exception as e:
         return d, [], "download error: %s" % str(e)[:120]
     total = dur(v)
-    starts = clip_times(total)
+    plan = plan_clips(total)
     made = []
-    for k, s in enumerate(starts, 1):
-        if make_clip(v, s, d, k):
+    for k, (st, ln) in enumerate(plan, 1):
+        if encode_clip(v, st, ln, d, k):
             made.append(k)
     try:
         os.remove(v)
     except Exception:
         pass
-    return d, made, "dur=%.0fs clips=%d" % (total, len(made))
+    return d, made, "dur=%.0fs clips=%d/%d" % (total, len(made), len(plan))
 
 
 def main():
@@ -192,6 +276,7 @@ def main():
               flush=True)
     log("packs=%d stickers=%d elapsed=%.1fs" % (len(packs), total_stickers, time.time() - T0))
     print("LINKS_JSON " + json.dumps(links), flush=True)
+    report_out(links, len(packs), total_stickers, idx)
 
 
 if __name__ == "__main__":
