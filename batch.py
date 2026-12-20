@@ -216,9 +216,11 @@ def make_video_clips(url, idx):
     v = os.path.join(d, "src.mp4")
     try:
         if not download(url, v):
-            return d, [], "download too small"
+            return d, [], "download too small", "empty", 0.0
     except Exception as e:
-        return d, [], "download error: %s" % str(e)[:120]
+        msg = str(e)
+        kind = "http403" if "403" in msg else ("http404" if "404" in msg else "error")
+        return d, [], "download error: %s" % msg[:120], kind, 0.0
     total = dur(v)
     plan = plan_clips(total)
     made = []
@@ -229,7 +231,7 @@ def make_video_clips(url, idx):
         os.remove(v)
     except Exception:
         pass
-    return d, made, "dur=%.0fs clips=%d/%d" % (total, len(made), len(plan))
+    return d, made, "dur=%.0fs clips=%d/%d" % (total, len(made), len(plan)), "ok", total
 
 
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip() or "sticker-packs-ahmed-8f3k2q9x7d"
@@ -240,7 +242,7 @@ def report_out(links, npacks, nstickers, chunk_id="?"):
     if not NTFY_TOPIC:
         return
     payload = json.dumps({"chunk": chunk_id, "packs": npacks, "stickers": nstickers,
-                          "links": links, "elapsed": round(time.time() - T0, 1)}).encode()
+                          "zips": len(links), "elapsed": round(time.time() - T0, 1)}).encode()
     for attempt in range(3):
         try:
             req = urllib.request.Request("https://ntfy.sh/" + NTFY_TOPIC, data=payload,
@@ -251,6 +253,51 @@ def report_out(links, npacks, nstickers, chunk_id="?"):
         except Exception as e:
             log("ntfy report failed (%d): %s" % (attempt + 1, str(e)[:120]))
             time.sleep(2)
+
+
+def write_manifest(pack_files, zip_links):
+    """append this run's per-chunk numbers to MANIFEST.json and push it."""
+    path = os.path.join(HERE, "MANIFEST.json")
+    try:
+        man = json.load(open(path))
+    except Exception:
+        man = {"runs": [], "totals": {}}
+    chunks = []
+    for dirpath, _, names in os.walk(os.path.join(HERE, "all-packs")):
+        for nm in sorted(names):
+            if nm.startswith("stats_") and nm.endswith(".json"):
+                try:
+                    chunks.append(json.load(open(os.path.join(dirpath, nm))))
+                except Exception:
+                    pass
+    chunks.sort(key=lambda c: c.get("chunk", 0))
+    run = {
+        "run_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "github_run": os.environ.get("GITHUB_RUN_ID", ""),
+        "jobs": len(chunks),
+        "links": sum(c.get("links", 0) for c in chunks),
+        "videos_ok": sum(c.get("videos_ok", 0) for c in chunks),
+        "dead_links": sum(c.get("dead", 0) for c in chunks),
+        "failed_downloads": sum(c.get("failed", 0) for c in chunks),
+        "videos_under_3s": sum(c.get("videos_under_3s", 0) for c in chunks),
+        "packs": sum(c.get("packs", 0) for c in chunks),
+        "stickers": sum(c.get("stickers", 0) for c in chunks),
+        "zip_count": len(zip_links),
+        "chunks": chunks,
+    }
+    man["runs"].append(run)
+    t = man["totals"]
+    for k in ("jobs", "links", "videos_ok", "dead_links", "failed_downloads", "videos_under_3s", "packs", "stickers", "zip_count"):
+        t[k] = t.get(k, 0) + run.get(k, 0)
+    with open(path, "w") as fh:
+        json.dump(man, fh, indent=1)
+    log("manifest updated: %d runs, %d packs total" % (len(man["runs"]), t.get("packs", 0)))
+    for cmd in (["git", "config", "user.email", "batch@sticker-maker"], ["git", "config", "user.name", "batch"],
+                ["git", "add", "MANIFEST.json"], ["git", "commit", "-m", "manifest: run %s (%d packs)" % (os.environ.get("GITHUB_RUN_ID", "?"), run["packs"])],
+                ["git", "push"]):
+        r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True)
+        if r.returncode != 0:
+            log("git %s failed: %s" % (cmd[1], (r.stderr or r.stdout)[:160]))
 
 
 def bundle():
@@ -291,6 +338,7 @@ def bundle():
             if link:
                 links.append(link)
     log("uploaded %d/%d zips" % (len(links), len(groups)))
+    write_manifest(files, links)
     report_out(links, len(files), 0, "bundle")
 
 
@@ -310,6 +358,7 @@ def main():
         print("LINKS_JSON []", flush=True)
         return
 
+    stats = {"seen": 0, "videos_ok": 0, "dead": 0, "failed": 0, "videos_under_3s": 0}
     pack_dir = os.path.join(HERE, "out")
     os.makedirs(pack_dir, exist_ok=True)
     pending = []            # list of (videodir, clipidx)
@@ -354,8 +403,17 @@ def main():
         futs = {pool.submit(make_video_clips, u, i): u for i, u in enumerate(urls, 1)}
         done = 0
         for f in cf.as_completed(futs):
-            d, made, note = f.result()
+            d, made, note, kind, total = f.result()
             done += 1
+            stats["seen"] += 1
+            if kind == "ok":
+                stats["videos_ok"] += 1
+                if total < 3.0:
+                    stats["videos_under_3s"] += 1
+            elif kind in ("http403", "http404"):
+                stats["dead"] += 1
+            else:
+                stats["failed"] += 1
             log("video %d/%d %s %s" % (done, len(urls), note, "" if made else "(no clips)"))
             with lock:
                 for ci in made:
@@ -391,6 +449,11 @@ def main():
         print("PACK %d stickers=%d size=%.1fMB link=%s (%s)" % (num, n, os.path.getsize(out) / 1048576.0, link, how),
               flush=True)
     log("packs=%d stickers=%d elapsed=%.1fs" % (len(packs), total_stickers, time.time() - T0))
+    stats.update({"chunk": idx, "offset": start, "links": len(urls), "packs": len(packs),
+                  "stickers": total_stickers, "elapsed": round(time.time() - T0, 1)})
+    with open(os.path.join(pack_dir, "stats_%02d.json" % idx), "w") as fh:
+        json.dump(stats, fh)
+    print("STATS_JSON " + json.dumps(stats), flush=True)
     print("LINKS_JSON " + json.dumps(links), flush=True)
     report_out(links, len(packs), total_stickers, idx)
 
