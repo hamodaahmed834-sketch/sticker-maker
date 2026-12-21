@@ -37,10 +37,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: deps
+        continue-on-error: true
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
-          python -m pip install -q Pillow imageio-ffmpeg
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq ffmpeg || true
+          python -m pip install -q Pillow imageio-ffmpeg || true
+          python -c "import shutil; print('ffmpeg:', shutil.which('ffmpeg'))"
       - name: write links.txt from the dispatch input
         env:
           LINKS_B64: ${{ inputs.links }}
